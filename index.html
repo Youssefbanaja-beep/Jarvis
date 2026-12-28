@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>JARVIS</title>
+<style>
+:root{--c:#35e0ff;--b:#1677ff;--t:#d8f6ff;--d:#5b8796;--l:#0e3442}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:#000;color:var(--t);font:16px/1.5 -apple-system,"SF Arabic",sans-serif;color-scheme:dark}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom)}
+header{display:flex;justify-content:space-between;color:var(--d);padding:8px 0;font-variant-numeric:tabular-nums}
+#core{width:170px;height:170px;margin:4px auto;position:relative;border:0;background:none;flex:none}
+#core i{position:absolute;border-radius:50%;border:2px solid transparent;animation:s 9s linear infinite}
+#core i:nth-child(1){inset:0;border-top-color:var(--c);border-bottom-color:var(--l)}
+#core i:nth-child(2){inset:14px;border:3px dashed var(--b);animation-duration:22s;animation-direction:reverse}
+#core i:nth-child(3){inset:32px;border-left-color:var(--c);border-right-color:var(--c);animation-duration:4s}
+#core i:nth-child(4){inset:52px;background:radial-gradient(#fff,var(--c) 25%,#02303f 70%,transparent);animation:p 3s ease-in-out infinite;box-shadow:0 0 35px #35e0ff66}
+@keyframes s{to{transform:rotate(360deg)}}@keyframes p{50%{transform:scale(1.12)}}
+.listening i:nth-child(4){animation-duration:1.2s!important}
+.thinking i{animation-duration:1s!important}
+.speaking i:nth-child(4){animation-duration:.4s!important}
+@media(prefers-reduced-motion:reduce){#core i{animation:none!important}}
+#state{text-align:center;color:var(--c)}
+#log{flex:1;overflow:auto;padding:8px 0;min-height:0}
+.m{white-space:pre-wrap;margin:8px 0;padding-inline-start:10px;border-inline-start:2px solid var(--c)}
+.user{border-color:var(--l);color:var(--d)}
+.act{font-size:13px;color:var(--d);margin:4px 0}
+button,input{font:inherit;color:var(--t);background:#02141b;border:1px solid var(--l);border-radius:8px;padding:9px 12px}
+button{cursor:pointer}button[aria-pressed=true]{border-color:var(--c);color:var(--c)}
+a{color:var(--c)}
+nav{display:flex;gap:8px;margin-bottom:8px}nav button{flex:1}
+#f{display:flex;gap:8px;margin-bottom:8px}#q{flex:1;min-width:0}
+dialog{background:#000;color:var(--t);border:1px solid var(--c);border-radius:12px;width:92%;max-height:80%}
+</style></head><body>
+<header><span id="clock"></span><span id="wx">Weather off</span></header>
+<button id="core" aria-label="Talk to JARVIS"><i></i><i></i><i></i><i></i></button>
+<div id="state" role="status">Tap the core to talk</div>
+<div id="log" aria-live="polite"></div>
+<nav><button id="hands" aria-pressed="false">Hey JARVIS</button><button id="lang">English</button><button id="set">Settings</button></nav>
+<form id="f"><input id="q" dir="auto" placeholder="Type to JARVIS" autocomplete="off"><button>Send</button></form>
+<dialog id="dlg">
+<p>Claude API key (stays in this browser)</p>
+<input id="key" type="password" style="width:100%">
+<p>Memory</p><div id="mems"></div>
+<p><button id="memOn"></button> <button id="wipe">Erase history and memory</button> <button id="close">Save and close</button></p>
+</dialog>
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{note('Could not save: browser storage is unavailable')}};
+let key=load('key',''),mem=load('mem',[]),hist=load('hist',[]),memOn=load('memOn',true),lang=load('lang','en-US');
+let busy=false,hands=false,rec=null;
+
+function add(cls,text){const d=document.createElement('div');d.className=cls;d.dir='auto';d.textContent=text;$('log').append(d);$('log').scrollTop=1e9;return d}
+const note=t=>add('act',new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'  '+t);
+function state(s,label){$('core').className=s;$('state').textContent=label||(s?s[0].toUpperCase()+s.slice(1):hands?'Say “Hey JARVIS”':'Tap the core to talk')}
+hist.forEach(m=>add('m '+m.role,m.content));
+setInterval(()=>$('clock').textContent=new Date().toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'}),1000);
+
+$('wx').onclick=()=>navigator.geolocation.getCurrentPosition(async p=>{
+ try{const r=await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${p.coords.latitude}&longitude=${p.coords.longitude}&current=temperature_2m`);
+ $('wx').textContent=Math.round((await r.json()).current.temperature_2m)+'°C'}catch{$('wx').textContent='Weather unavailable'}
+},()=>$('wx').textContent='Location blocked');
+
+const str={type:'string'};
+const tool=(name,description,props)=>({name,description,input_schema:{type:'object',properties:props,required:Object.keys(props)}});
+const tools=()=>[{type:'web_search_20250305',name:'web_search',max_uses:4},
+ ...(memOn?[tool('remember','Save a lasting fact or preference about the user. Never save passwords or keys.',{fact:str})]:[]),
+ tool('create_event','Offer a calendar event file. start and end are local time, YYYYMMDDTHHMMSS.',{title:str,start:str,end:str}),
+ tool('run_shortcut','Offer to run one of the user\'s iOS Shortcuts by name, with text input. Only for names the user gave.',{name:str,input:str})];
+
+function offer(label,href,file){const d=add('act',''),a=document.createElement('a');a.href=href;a.textContent=label;if(file)a.download=file;d.append(a);$('log').scrollTop=1e9}
+function run(n,i){
+ if(n==='remember'){mem.push(i.fact);save('mem',mem);note('Remembered: '+i.fact);return 'Saved'}
+ if(n==='create_event'){
+  const t=String(i.title).replace(/[\r\n]+/g,' ').replace(/([\\;,])/g,'\\$1');
+  const ics=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//JARVIS//EN','BEGIN:VEVENT','UID:'+Date.now()+'@jarvis','DTSTAMP:'+new Date().toISOString().replace(/[-:]|\.\d+/g,''),'DTSTART:'+i.start,'DTEND:'+i.end,'SUMMARY:'+t,'END:VEVENT','END:VCALENDAR'].join('\r\n');
+  offer('Add to calendar: '+i.title,'data:text/calendar;charset=utf-8,'+encodeURIComponent(ics),'event.ics');return 'Link shown. NOT added until the user taps it and confirms.'}
+ if(n==='run_shortcut'){offer(`Run shortcut “${i.name}” with: ${i.input}`,`shortcuts://run-shortcut?name=${encodeURIComponent(i.name)}&input=text&text=${encodeURIComponent(i.input)}`);return 'Link shown. NOT run until the user taps it. Result is not reported back.'}
+ return 'Unknown tool'}
+
+async function ask(text){
+ if(busy||!text.trim())return;
+ if(!key){$('set').click();return}
+ busy=true;stop();add('m user',text);hist.push({role:'user',content:text});state('thinking');
+ const system=`You are JARVIS, a calm, confident, precise personal assistant. Reply in the user's language; if they use Saudi Arabic, answer in Saudi dialect. Keep spoken replies short, plain text, no markdown. Search the web for current facts. Never claim an action happened unless a tool result says so. Ask before anything sensitive. Now: ${new Date().toString()}.${memOn?' Saved facts about the user: '+JSON.stringify(mem):''}`;
+ let msgs=hist.slice(-20),out='';
+ while(msgs[0].role!=='user')msgs.shift();
+ try{
+  for(let step=0;step<6;step++){
+   const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',signal:AbortSignal.timeout(90000),headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:'claude-sonnet-5-6',max_tokens:2000,system,tools:tools(),messages:msgs})});
+   const j=await r.json();if(!r.ok)throw Error(j.error?.message||r.status);
+   out+=j.content.filter(b=>b.type==='text').map(b=>b.text).join('');
+   if(j.content.some(b=>b.type==='server_tool_use'))note('Searched the web');
+   const links=j.content.flatMap(b=>b.citations||[]).filter(c=>/^https?:/.test(c.url));
+   [...new Set(links.map(c=>c.url))].slice(0,3).forEach(u=>offer(new URL(u).hostname,u));
+   msgs=[...msgs,{role:'assistant',content:j.content}];
+   if(j.stop_reason==='tool_use')msgs.push({role:'user',content:j.content.filter(b=>b.type==='tool_use').map(b=>({type:'tool_result',tool_use_id:b.id,content:run(b.name,b.input)}))});
+   else if(j.stop_reason!=='pause_turn')break;
+  }
+  out=out||'I could not complete that.';
+  add('m assistant',out);hist.push({role:'assistant',content:out});hist=hist.slice(-60);save('hist',hist);busy=false;speak(out);
+ }catch(e){hist.pop();busy=false;note('Error: '+e.message);state('');listen()}
+}
+
+function speak(t){
+ const u=new SpeechSynthesisUtterance(t),l=/[\u0600-\u06FF]/.test(t)?'ar-SA':'en-GB';
+ u.lang=l;const v=speechSynthesis.getVoices().filter(v=>v.lang.replace('_','-')===l);
+ u.voice=v.find(v=>/premium|enhanced/i.test(v.name+v.voiceURI))||v[0]||null;
+ u.onend=u.onerror=()=>{state('');listen()};
+ state('speaking');speechSynthesis.cancel();speechSynthesis.speak(u)}
+
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+function stop(){if(rec){rec.onend=null;rec.abort();rec=null}}
+function listen(manual){
+ if(!manual&&!hands)return state('');
+ if(!SR)return note('Voice input is not available here. Open this page in Safari.');
+ stop();rec=new SR();rec.lang=lang;let heard=false,failed=false;
+ rec.onresult=e=>{let t=e.results[e.results.length-1][0].transcript.trim();
+  if(!manual){const m=t.match(/(jarvis|جارفيس|جارفس)[\s,.،]*/i);if(!m)return;t=t.slice(m.index+m[0].length)||'Hey JARVIS'}
+  heard=true;stop();ask(t)};
+ rec.onerror=e=>{if(e.error!=='no-speech'&&e.error!=='aborted'){failed=true;hands=false;$('hands').setAttribute('aria-pressed',false);state('');note(e.error==='not-allowed'||e.error==='service-not-allowed'?'Microphone blocked. Open the hosted page in Safari and allow the microphone.':'Microphone error: '+e.error)}};
+ rec.onend=()=>{rec=null;if(failed){hands=false;$('hands').setAttribute('aria-pressed',false);state('')}else if(hands&&!heard&&!busy)setTimeout(()=>{if(!rec&&!busy&&hands)listen()},400);else state('')};
+ try{rec.start();state('listening',manual?'Listening':'Say “Hey JARVIS”')}catch(e){note('Could not start the microphone: '+e.message)}}
+
+const unlock=()=>speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+$('core').onclick=()=>{speechSynthesis.cancel();unlock();listen(true)};
+$('hands').onclick=()=>{hands=!hands;$('hands').setAttribute('aria-pressed',hands);unlock();hands?listen():(stop(),state(''))};
+const showLang=()=>$('lang').textContent=lang==='ar-SA'?'العربية':'English';showLang();
+$('lang').onclick=()=>{lang=lang==='ar-SA'?'en-US':'ar-SA';save('lang',lang);showLang();if(hands)listen()};
+$('f').onsubmit=e=>{e.preventDefault();unlock();const t=$('q').value;if(!busy){$('q').value='';ask(t)}};
+function drawMem(){$('memOn').textContent='Memory: '+(memOn?'on':'off');$('mems').replaceChildren(...mem.map((f,i)=>{const b=document.createElement('button');b.textContent=f+'  ✕';b.dir='auto';b.onclick=()=>{mem.splice(i,1);save('mem',mem);drawMem()};return b}));if(!mem.length)$('mems').textContent='Nothing saved yet.'}
+$('set').onclick=()=>{$('key').value=key;drawMem();$('dlg').showModal()};
+$('close').onclick=()=>{key=$('key').value.trim();save('key',key);$('dlg').close()};
+$('memOn').onclick=()=>{memOn=!memOn;save('memOn',memOn);drawMem()};
+$('wipe').onclick=()=>{if($('wipe').dataset.sure){mem=[];hist=[];save('mem',mem);save('hist',hist);$('log').replaceChildren();$('wipe').textContent='Erased';delete $('wipe').dataset.sure;drawMem()}else{$('wipe').dataset.sure=1;$('wipe').textContent='Tap again to erase'}};
+</script></body></html>
